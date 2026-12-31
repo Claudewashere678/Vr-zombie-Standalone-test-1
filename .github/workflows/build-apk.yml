@@ -1,0 +1,103 @@
+name: Quiet County
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to do
+        type: choice
+        options: [build, create-signing-key]
+        default: build
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  signing-key:
+    if: inputs.task == 'create-signing-key'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create key
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          test ${#KEYSTORE_PASSWORD} -ge 6 || { echo "Add the KEYSTORE_PASSWORD secret first (6+ characters)"; exit 1; }
+          keytool -genkeypair -keystore key.keystore -alias quietcounty -keyalg RSA -keysize 2048 \
+            -validity 10000 -storepass:env KEYSTORE_PASSWORD -keypass:env KEYSTORE_PASSWORD -dname "CN=Quiet County"
+          base64 -w0 key.keystore > KEYSTORE_BASE64.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signing-key
+          path: KEYSTORE_BASE64.txt
+          retention-days: 1
+
+  build:
+    if: inputs.task == 'build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      META_APP_ID: ${{ secrets.META_APP_ID }}
+      META_APP_SECRET: ${{ secrets.META_APP_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          if ls QuietCounty_Stage1*.zip >/dev/null 2>&1; then
+            unzip -q -o "$(ls -t QuietCounty_Stage1*.zip | head -1)"
+          fi
+          test -f QuietCounty/Packages/manifest.json
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+
+      - uses: buildalon/unity-setup@v2
+        with:
+          version-file: QuietCounty/ProjectSettings/ProjectVersion.txt
+          build-targets: Android
+
+      - uses: buildalon/activate-unity-license@v2
+        with:
+          license: Personal
+          username: ${{ secrets.UNITY_USERNAME }}
+          password: ${{ secrets.UNITY_PASSWORD }}
+
+      - name: Set up project
+        run: |
+          "$UNITY_EDITOR_PATH" -batchmode -nographics -quit -projectPath "$PWD/QuietCounty" \
+            -buildTarget Android -executeMethod ProjectBuilder.SetUp -logFile - 2>&1 | tee setup.log
+
+      - name: Build APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/key.keystore"
+            export KEYSTORE_PATH="$RUNNER_TEMP/key.keystore"
+          fi
+          "$UNITY_EDITOR_PATH" -batchmode -nographics -quit -projectPath "$PWD/QuietCounty" \
+            -buildTarget Android -executeMethod ProjectBuilder.BuildApk -logFile - 2>&1 | tee build.log
+          test -f QuietCounty/Builds/QuietCounty.apk
+
+      - name: Show errors
+        if: failure()
+        run: grep -hE "error CS|Shader error|BuildFailedException|Exception:|FAILURE|^Error" setup.log build.log | sort -u | head -60 || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apk-and-logs
+          path: |
+            QuietCounty/Builds/*.apk
+            *.log
+          retention-days: 7
+
+      - uses: RageAgainstThePixel/setup-ovr-platform-util@v2
+        if: env.META_APP_ID != ''
+
+      - name: Send to headset (ALPHA channel)
+        if: env.META_APP_ID != ''
+        run: |
+          ovr-platform-util upload-quest-build --app-id "$META_APP_ID" --app-secret "$META_APP_SECRET" \
+            --apk QuietCounty/Builds/QuietCounty.apk --channel ALPHA --age-group TEENS_AND_ADULTS

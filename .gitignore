@@ -1,0 +1,4 @@
+QuietCounty/Library/
+QuietCounty/Builds/
+*.keystore
+KEYSTORE_BASE64.txt
